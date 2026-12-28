@@ -1,0 +1,26 @@
+plugin_type = "MiningWorldsPlugin"
+
+[[cases]]
+name = "status_and_list"
+actions = [
+  "console_cmd mining status",
+  "assert_msg [MiningWorlds] worlds=3",
+  "console_cmd mining list",
+  "assert_msg mining_overworld",
+  "assert_msg mining_nether",
+  "assert_msg mining_end",
+]
+
+[[cases]]
+name = "default_world_reset_refused"
+actions = [
+  "console_cmd mining reset overworld",
+  "assert_msg Refusing to reset reserved default world",
+]
+
+[[cases]]
+name = "unknown_subcommand_usage"
+actions = [
+  "console_cmd mining nope",
+  "assert_msg Unknown subcommand",
+]

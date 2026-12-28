@@ -1,0 +1,40 @@
+name = "Sunrise Mining Worlds"
+summary = "Scheduled resource-world provisioning, safe evacuation, deterministic seed rotation and audited resets."
+description = """
+Scheduled resource-world management for Sunrise servers, built on the SDK 8.2
+`WorldLifecycleHost`, `ChunkWorldHost` and `AuditSink` contracts.
+
+## Features
+
+- Provision configurable mining worlds (`mining_overworld`, `mining_nether`, `mining_end`) with per-world environment, generator, seed and reset interval
+- Deterministic seed rotation (`seed + seed_step`) or explicit `/mining reset <world> [seed]` overrides
+- Safe reset protocol: broadcast countdown warnings, evacuate every player in the mining world to the configured fallback/spawn world, request a pre-reset snapshot, then call `WorldLifecycleHost::reset`
+- Refuses to provision or reset reserved default/vanilla worlds
+- Structured `AuditSink` entries on every reset and provisioning attempt
+- Admin-console `PanelDescriptor` showing configured mining worlds, current seeds, next scheduled reset, active player counts and reset totals
+- Configuration persisted through `ConfigStore` (`miningworlds.toml`)
+
+## Commands
+
+Root command `/mining`, permission `miningworlds.admin`
+
+- `/mining tp [world:word]` — teleport yourself to a configured mining world
+- `/mining status` — show schedules, seeds, active players and pending reset countdown
+- `/mining reset <world:word> [seed:int]` — start a safe reset of a mining world, optionally with an explicit seed
+- `/mining list` — list configured mining worlds
+
+## Requirements
+
+- Sunrise server with Plugin SDK 8.2.0 (API 0.2)
+- Host seams: `WorldLifecycleHost`, `ChunkWorldHost`, `AuditSink`
+"""
+authors = ["darkliro"]
+license = "PolyForm-Shield-1.0.0"
+homepage = "https://github.com/darkliro/sunrise-miningworlds"
+issues = "https://github.com/darkliro/sunrise-miningworlds/issues"
+icon = "icon.png"
+categories = ["worldgen", "management"]
+
+[[screenshots]]
+path = "overview.png"
+caption = "Sunrise Mining Worlds overview"
