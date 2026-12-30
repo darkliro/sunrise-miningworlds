@@ -5,6 +5,7 @@ pub mod config;
 pub mod engine;
 pub mod sdk_plugin;
 pub mod service;
+pub mod storage;
 
 use std::sync::Arc;
 

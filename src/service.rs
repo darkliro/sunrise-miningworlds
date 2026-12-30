@@ -1,6 +1,7 @@
 //! Host-orchestrated provisioning, scheduled/manual resets, evacuation, backups and auditing.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use sunrise_plugin_sdk::actor::CommandActor;
@@ -20,18 +21,25 @@ use sunrise_plugin_sdk::world_snapshot::{
 use crate::PLUGIN_NAME;
 use crate::config::{MiningWorldsConfig, is_reserved_world_name, load_config, save_config};
 use crate::engine::{
-    MINING_PREFIX, ManagedWorldState, MiningWorldsEngine, PendingReset, PendingStep,
+    MINING_PREFIX, ManagedWorldState, MiningWorldsEngine, MiningWorldsState, PendingReset,
+    PendingStep,
 };
+use crate::storage::{atomic_write, confined_read_path, confined_write_path};
+
+const STATE_FILE: &str = "miningworlds-state.json";
+const STATE_VERSION: u32 = 1;
 
 struct ServiceState {
     engine: MiningWorldsEngine,
     owner: Option<ChunkTicketOwner>,
     snapshot_owner: Option<SnapshotOwner>,
+    data_dir: Option<PathBuf>,
 }
 
 /// Thread-safe mining-world service exported through the host `ServiceRegistry`.
 pub struct MiningWorldsService {
     inner: Mutex<ServiceState>,
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl MiningWorldsService {
@@ -42,12 +50,73 @@ impl MiningWorldsService {
                 engine: MiningWorldsEngine::new(config),
                 owner: None,
                 snapshot_owner: None,
+                data_dir: None,
             }),
+            write_lock: Arc::new(Mutex::new(())),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, ServiceState> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Sets the confined plugin data directory used for runtime state persistence.
+    pub fn set_data_dir(&self, dir: PathBuf) {
+        self.lock().data_dir = Some(dir);
+    }
+
+    /// Loads persisted seeds, schedules and reset counters, if present.
+    pub fn load_state(&self) -> Result<bool, String> {
+        let Some(dir) = self.lock().data_dir.clone() else {
+            return Ok(false);
+        };
+        let path = confined_read_path(&dir, Path::new(STATE_FILE))
+            .map_err(|err| format!("resolve {STATE_FILE}: {err}"))?;
+        if !path.exists() {
+            return Ok(false);
+        }
+        let bytes =
+            std::fs::read(&path).map_err(|err| format!("read {}: {err}", path.display()))?;
+        let state: MiningWorldsState =
+            serde_json::from_slice(&bytes).map_err(|err| format!("parse {STATE_FILE}: {err}"))?;
+        if state.version != STATE_VERSION {
+            return Err(format!(
+                "unsupported {STATE_FILE} version {} (expected {STATE_VERSION})",
+                state.version
+            ));
+        }
+        self.lock().engine.import_state(&state);
+        Ok(true)
+    }
+
+    fn state_snapshot(&self) -> Option<(PathBuf, MiningWorldsState)> {
+        let state = self.lock();
+        let dir = state.data_dir.clone()?;
+        Some((dir, state.engine.export_state()))
+    }
+
+    /// Atomically persists runtime state; never called while holding the state mutex.
+    pub fn persist_state(&self) -> Result<(), String> {
+        let Some((dir, snapshot)) = self.state_snapshot() else {
+            return Ok(());
+        };
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        write_state(&dir, &snapshot)
+    }
+
+    /// Persists a state snapshot on a background thread so scheduler ticks never block on I/O.
+    pub fn persist_state_async(&self) {
+        let Some((dir, snapshot)) = self.state_snapshot() else {
+            return;
+        };
+        let write_lock = Arc::clone(&self.write_lock);
+        std::thread::spawn(move || {
+            let _guard = write_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = write_state(&dir, &snapshot);
+        });
     }
 
     pub fn set_host_bindings(&self, owner: ChunkTicketOwner, snapshot_owner: SnapshotOwner) {
@@ -257,6 +326,7 @@ impl MiningWorldsService {
             }
         }
         let _ = self.flush_audit(server);
+        self.persist_state_async();
         messages
     }
 
@@ -399,6 +469,7 @@ impl MiningWorldsService {
             }
         }
         let _ = self.flush_audit(server);
+        self.persist_state_async();
         messages
     }
 
@@ -538,6 +609,7 @@ impl MiningWorldsService {
                     now_millis,
                     evacuated,
                 );
+                self.persist_state_async();
                 let line = format!(
                     "{MINING_PREFIX} Mining world '{}' reset complete: seed={} evacuated={} {}",
                     pending.world, new_seed, evacuated, backup_detail
@@ -595,6 +667,7 @@ impl MiningWorldsService {
         self.lock()
             .engine
             .apply_reset_failure(&pending.world, now_millis);
+        self.persist_state_async();
         let line = format!(
             "{MINING_PREFIX} Mining world '{}' reset failed: {reason}",
             pending.world
@@ -638,7 +711,11 @@ impl MiningWorldsService {
         }
         let world_id = WorldId::new(&target.name)
             .map_err(|err| format!("{MINING_PREFIX} invalid world id: {err}"))?;
-        let destination = Location::at(world_id, 0.0, 64.0, 0.0);
+        let mut safe_y = 64.0_f64;
+        server.with_world(&world_id, &mut |world| {
+            safe_y = f64::from(world.highest_block_y(0, 0).saturating_add(1).max(1));
+        });
+        let destination = Location::at(world_id, 0.0, safe_y, 0.0);
         let mut teleport_result = None;
         let found = server.with_player(player_id, &mut |player| {
             teleport_result = Some(player.teleport(destination.clone()));
@@ -657,4 +734,91 @@ impl MiningWorldsService {
     }
 }
 
+fn write_state(dir: &Path, state: &MiningWorldsState) -> Result<(), String> {
+    let path = confined_write_path(dir, Path::new(STATE_FILE))
+        .map_err(|err| format!("resolve {STATE_FILE}: {err}"))?;
+    let json =
+        serde_json::to_vec_pretty(state).map_err(|err| format!("serialize {STATE_FILE}: {err}"))?;
+    atomic_write(&path, &json).map_err(|err| format!("write {}: {err}", path.display()))
+}
+
 pub type SharedMiningWorldsService = Arc<MiningWorldsService>;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::config::MiningWorldConfig;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sunrise-miningworlds-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn config() -> MiningWorldsConfig {
+        MiningWorldsConfig {
+            reset_warning_seconds: 2,
+            fallback_world: "overworld".to_owned(),
+            worlds: vec![MiningWorldConfig {
+                name: "mining_overworld".to_owned(),
+                environment: "normal".to_owned(),
+                generator: Some("normal".to_owned()),
+                seed: 42,
+                seed_step: 100,
+                reset_interval_seconds: 60,
+            }],
+            ..MiningWorldsConfig::default()
+        }
+        .normalized()
+    }
+
+    #[test]
+    fn crash_restart_restores_seeds_and_next_reset() {
+        let dir = temp_dir("restart");
+        let first = MiningWorldsService::new(config());
+        first.set_data_dir(dir.clone());
+        first
+            .lock()
+            .engine
+            .set_provisioned("mining_overworld", 1_000);
+        first
+            .lock()
+            .engine
+            .apply_reset_success("mining_overworld", 142, 2_000, 0);
+        first.persist_state().expect("persist state");
+
+        let restarted = MiningWorldsService::new(config());
+        restarted.set_data_dir(dir.clone());
+        assert!(restarted.load_state().expect("load state"));
+        let world = restarted
+            .worlds()
+            .into_iter()
+            .find(|world| world.name == "mining_overworld")
+            .expect("world");
+        assert_eq!(world.seed, 142);
+        assert_eq!(world.reset_count, 1);
+        assert!(world.provisioned);
+        assert_eq!(restarted.total_resets(), 1);
+        assert_eq!(world.next_reset_millis, Some(62_000));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rejects_traversal_and_symlinked_state_paths() {
+        let dir = temp_dir("confined");
+        std::fs::create_dir_all(dir.join("real")).expect("real");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).expect("symlink");
+        assert!(confined_write_path(&dir, Path::new("../escape.json")).is_err());
+        #[cfg(unix)]
+        assert!(confined_write_path(&dir, Path::new("link/state.json")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

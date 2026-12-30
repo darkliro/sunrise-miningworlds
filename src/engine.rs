@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
 use sunrise_plugin_sdk::admin_panel::{PanelDescriptor, PanelWidget};
 use sunrise_plugin_sdk::component::Component;
 use sunrise_plugin_sdk::environment::Environment;
@@ -44,6 +45,25 @@ impl PendingReset {
         let elapsed = now_millis.saturating_sub(self.started_millis) / 1000;
         self.total_seconds.saturating_sub(elapsed)
     }
+}
+
+/// Crash-safe snapshot of runtime world state persisted under the plugin data directory.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MiningWorldsState {
+    pub version: u32,
+    #[serde(default)]
+    pub total_resets: u64,
+    #[serde(default)]
+    pub worlds: BTreeMap<String, PersistedWorldState>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PersistedWorldState {
+    pub seed: i64,
+    pub provisioned: bool,
+    pub reset_count: u64,
+    pub last_reset_millis: Option<u64>,
+    pub next_reset_millis: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -367,6 +387,47 @@ impl MiningWorldsEngine {
 
     pub fn record_provision_error(&mut self, record: AuditRecord) {
         self.push_audit(record);
+    }
+
+    /// Exports runtime seeds, schedules and reset counters for crash-safe persistence.
+    #[must_use]
+    pub fn export_state(&self) -> MiningWorldsState {
+        let worlds = self
+            .worlds
+            .iter()
+            .map(|world| {
+                (
+                    world.name.clone(),
+                    PersistedWorldState {
+                        seed: world.seed,
+                        provisioned: world.provisioned,
+                        reset_count: world.reset_count,
+                        last_reset_millis: world.last_reset_millis,
+                        next_reset_millis: world.next_reset_millis,
+                    },
+                )
+            })
+            .collect();
+        MiningWorldsState {
+            version: 1,
+            total_resets: self.total_resets,
+            worlds,
+        }
+    }
+
+    /// Restores persisted seeds, schedules and counters onto configured worlds.
+    pub fn import_state(&mut self, state: &MiningWorldsState) {
+        for world in &mut self.worlds {
+            if let Some(saved) = state.worlds.get(&world.name) {
+                world.seed = saved.seed;
+                world.provisioned = saved.provisioned;
+                world.reset_count = saved.reset_count;
+                world.last_reset_millis = saved.last_reset_millis;
+                world.next_reset_millis = saved.next_reset_millis;
+            }
+        }
+        self.total_resets = state.total_resets;
+        self.revision = self.revision.saturating_add(1);
     }
 
     #[must_use]

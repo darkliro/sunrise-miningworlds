@@ -65,6 +65,13 @@ impl Plugin for MiningWorldsPlugin {
             }
         };
         self.service.replace_config(config.clone());
+        self.service.set_data_dir(ctx.data_dir());
+        if let Err(err) = self.service.load_state() {
+            ctx.logger().warn(
+                PLUGIN_NAME,
+                &format!("failed to load persisted state: {err}"),
+            );
+        }
         self.service
             .set_host_bindings(ctx.chunk_ticket_owner(), ctx.snapshot_owner());
         ctx.register_service(Arc::clone(&self.service))?;
@@ -103,6 +110,10 @@ impl Plugin for MiningWorldsPlugin {
         if let Err(err) = persist_result {
             ctx.logger()
                 .warn(PLUGIN_NAME, &format!("failed to persist config: {err}"));
+        }
+        if let Err(err) = self.service.persist_state() {
+            ctx.logger()
+                .warn(PLUGIN_NAME, &format!("failed to persist state: {err}"));
         }
         ctx.logger().info(PLUGIN_NAME, "disabled");
         Ok(())
@@ -148,6 +159,11 @@ fn command_specs(service: &Arc<MiningWorldsService>) -> CommandSpec {
             CommandSpec::new("list")
                 .description("List configured mining worlds")
                 .usage("/mining list"),
+        )
+        .subcommand(
+            CommandSpec::new("reload")
+                .description("Reload mining world configuration from ConfigStore")
+                .usage("/mining reload"),
         )
 }
 
@@ -207,6 +223,26 @@ fn handle_command(
                     CommandResult::Ok(Some(message))
                 }
                 Err(message) => {
+                    sink.send_message(&message);
+                    CommandResult::Error(message)
+                }
+            }
+        }
+        "reload" => {
+            let store =
+                sunrise_plugin_sdk::config::ScopedConfigStore::new(server.config(), PLUGIN_NAME);
+            match service.load(&store) {
+                Ok(config) => {
+                    service.persist_state_async();
+                    let message = format!(
+                        "{MINING_PREFIX} Reloaded configuration ({} mining world(s))",
+                        config.worlds.len()
+                    );
+                    sink.send_message(&message);
+                    CommandResult::Ok(Some(message))
+                }
+                Err(err) => {
+                    let message = format!("{MINING_PREFIX} Failed to reload configuration: {err}");
                     sink.send_message(&message);
                     CommandResult::Error(message)
                 }
